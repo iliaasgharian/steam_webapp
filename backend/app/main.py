@@ -7,12 +7,28 @@ Run with:
 
 import anyio
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.routers import games, genres_categories, companies, sales, auth, users
 
 app = FastAPI(
     title="Steam Game Info & Analytics API",
     version="0.1.0",
+)
+
+# The Next.js dev server runs on http://localhost:3000 and calls this API at
+# http://localhost:8000 — browsers block cross-origin requests without CORS.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 app.include_router(games.router)
