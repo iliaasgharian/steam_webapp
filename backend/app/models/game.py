@@ -48,6 +48,18 @@ class Game(Base):
     last_fetched_at = Column(DateTime, nullable=True)
     fetch_success = Column(Boolean, default=True)
 
+    # PICS collection tracking: when the appid was first discovered and when
+    # its product info was last refreshed from Steam PICS.
+    first_discovered_at = Column(DateTime, nullable=True)
+    last_updated_at = Column(DateTime, nullable=True)
+
+    # PICS lifecycle tracking. The collector never deletes rows and never
+    # deactivates a product after a single missing response: is_active only
+    # flips to False after STEAM_PICS_MISS_THRESHOLD consecutive misses.
+    is_active = Column(Boolean, default=True, nullable=False)
+    last_seen_at = Column(DateTime, nullable=True)
+    pics_miss_count = Column(Integer, default=0, nullable=False)
+
     # Relationships
     genres = relationship("Genre", secondary=game_genres, backref="games")
     categories = relationship("Category", secondary=game_categories, backref="games")

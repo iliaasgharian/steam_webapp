@@ -90,6 +90,8 @@ services:
       # backend is unaware pooling is even happening, since PgBouncer
       # speaks the same PostgreSQL wire protocol.
       DATABASE_URL: postgresql://steam_user:steam_password@pgbouncer:6432/steam_games
+      # Steam Web API key for the app-list endpoint (https://steamcommunity.com/dev/apikey)
+      STEAM_API_KEY: ${STEAM_API_KEY:-}
     ports:
       - "9000:8000"
 

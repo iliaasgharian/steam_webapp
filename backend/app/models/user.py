@@ -24,6 +24,10 @@ class User(Base):
 
     is_active = Column(Boolean, default=True)
     is_verified = Column(Boolean, default=False)
+    # Grants access to the administrative Steam sync endpoints. Existing rows
+    # default to False; bootstrap the first admin via ADMIN_EMAILS or a manual
+    # UPDATE (see backend/README.md).
+    is_admin = Column(Boolean, default=False, nullable=False)
 
     created_at = Column(DateTime, nullable=False)
     last_login_at = Column(DateTime, nullable=True)

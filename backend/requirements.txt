@@ -11,3 +11,5 @@ python-multipart
 httpx
 pytest
 locust
+APScheduler>=3.10
+steam[client]==1.4.4
