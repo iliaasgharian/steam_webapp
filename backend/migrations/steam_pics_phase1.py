@@ -72,6 +72,8 @@ def run_migration(engine: Engine | None = None) -> dict[str, list[str]]:
             ("is_active", f"BOOLEAN NOT NULL DEFAULT {true_literal}"),
             ("last_seen_at", "TIMESTAMP"),
             ("pics_miss_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("first_discovered_at", "TIMESTAMP"),
+            ("last_updated_at", "TIMESTAMP"),
         ],
         "users": [
             ("is_admin", f"BOOLEAN NOT NULL DEFAULT {false_literal}"),
