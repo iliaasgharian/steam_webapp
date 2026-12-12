@@ -17,11 +17,15 @@ change number only after all upserts for a change batch have committed
 successfully.
 """
 
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import literal, or_, update
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from app.services.pics_client import PicsClient
 
 from app.models.game import Game
 from app.models.steam_sync_state import SteamSyncState
@@ -216,3 +220,157 @@ def register_missing(db: Session, appids: list[int], miss_threshold: int = 2) ->
         missing.append(int(appid))
     db.commit()
     return missing
+
+
+@dataclass
+class SyncResult:
+    """Outcome of one incremental sync run."""
+
+    status: str  # "completed" | "failed" | "force_update_required" | "skipped"
+    last_change_number: Optional[int]
+    processed: int = 0
+    missing: int = 0
+    successful_requests: int = 0
+    failed_requests: int = 0
+    started_at: datetime = field(default_factory=utcnow)
+    finished_at: datetime = field(default_factory=utcnow)
+    last_error: Optional[str] = None
+
+
+def sync_incremental(db: Session, client: "PicsClient") -> SyncResult:
+    """
+    Run one incremental PICS synchronization.
+
+    Flow:
+    1. Acquire the DB-level sync lock (skip if already held).
+    2. Ensure a baseline change number exists (capture it if the bootstrap
+       never ran).
+    3. Fetch changes since the last persisted change number.
+    4. If PICS demands a full update (``force_full_app_update``), do NOT
+       advance the change number; report a structured result.
+    5. Extract changed appids, resolve product info (client batches internally)
+       and upsert resolved products via the idempotent upsert logic.
+    6. Register unresolved appids via ``register_missing`` (two-miss threshold,
+       never deletes rows).
+    7. Only after all writes committed, save the new change number.
+    8. Release the lock in every exit path.
+    """
+    started_at = utcnow()
+    status = "completed"
+    last_error: Optional[str] = None
+
+    state = get_or_create_state(db)
+    if not acquire_sync_lock(db):
+        # Another run holds the lock; do not touch its lock state.
+        return SyncResult(
+            status="skipped",
+            last_change_number=state.last_change_number,
+            started_at=started_at,
+            finished_at=utcnow(),
+        )
+
+    try:
+        # Ensure a baseline exists (bootstrap may not have run yet).
+        if state.last_change_number is None:
+            changes = client.get_changes_since(1, app_changes=True, package_changes=False)
+            baseline = int(getattr(changes, "current_change_number", 1) or 1)
+            save_change_number(db, baseline, run_type="incremental")
+            state = get_or_create_state(db)
+
+        last_cn = int(state.last_change_number or 0)
+
+        changes = client.get_changes_since(last_cn, app_changes=True, package_changes=False)
+
+        if getattr(changes, "force_full_app_update", False):
+            last_error = (
+                "PICS requires a full update (force_full_app_update); "
+                "change number was not advanced"
+            )
+            status = "force_update_required"
+            return SyncResult(
+                status=status,
+                last_change_number=last_cn,
+                started_at=started_at,
+                finished_at=utcnow(),
+                last_error=last_error,
+            )
+
+        changed = [int(c.appid) for c in (getattr(changes, "app_changes", None) or [])]
+        current_cn = int(getattr(changes, "current_change_number", last_cn) or last_cn)
+
+        if not changed:
+            # Nothing changed since the last processed change number.
+            save_change_number(db, current_cn, run_type="incremental")
+            return SyncResult(
+                status="completed",
+                last_change_number=current_cn,
+                successful_requests=client.successful_requests,
+                failed_requests=client.failed_requests,
+                started_at=started_at,
+                finished_at=utcnow(),
+            )
+
+        # Resolve product info for the changed appids (batching handled by the client).
+        try:
+            products = client.get_product_info(changed) or {}
+        except Exception as exc:  # noqa: BLE001 - isolate request failure
+            last_error = f"PICS product-info request failed for changed appids {changed}: {exc}"
+            status = "failed"
+            return SyncResult(
+                status=status,
+                last_change_number=last_cn,
+                last_error=last_error,
+                started_at=started_at,
+                finished_at=utcnow(),
+            )
+
+        # Upsert resolved products (atomic; rolls back on DB error).
+        try:
+            upsert_products(db, products)
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"database upsert failed: {exc}"
+            status = "failed"
+            return SyncResult(
+                status=status,
+                last_change_number=last_cn,
+                last_error=last_error,
+                started_at=started_at,
+                finished_at=utcnow(),
+            )
+
+        processed = len(products)
+
+        # Missing products: changed appids that did not resolve. register_missing
+        # only deactivates after the miss threshold; rows are never deleted.
+        unresolved = sorted(set(int(a) for a in changed) - set(int(a) for a in products.keys()))
+        if unresolved:
+            register_missing(db, unresolved, miss_threshold=2)
+
+        # All writes committed; only now advance the change number.
+        try:
+            save_change_number(db, current_cn, run_type="incremental")
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"persisting new change number failed: {exc}"
+            status = "failed"
+            return SyncResult(
+                status=status,
+                last_change_number=last_cn,
+                processed=processed,
+                missing=len(unresolved),
+                last_error=last_error,
+                started_at=started_at,
+                finished_at=utcnow(),
+            )
+
+        return SyncResult(
+            status="completed",
+            last_change_number=current_cn,
+            processed=processed,
+            missing=len(unresolved),
+            successful_requests=client.successful_requests,
+            failed_requests=client.failed_requests,
+            started_at=started_at,
+            finished_at=utcnow(),
+        )
+    finally:
+        release_sync_lock(db, status=status, error=last_error)
