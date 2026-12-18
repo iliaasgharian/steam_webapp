@@ -39,6 +39,89 @@ from app.config import (
 
 logger = logging.getLogger(__name__)
 
+LOGIN_STAGE_CM_CONNECTION = "cm_connection"
+LOGIN_STAGE_SECURE_CHANNEL = "secure_channel"
+LOGIN_STAGE_ANONYMOUS_AUTH = "anonymous_auth"
+LOGIN_STAGE_UNKNOWN = "unknown"
+
+
+def _connection_snapshot(client: Any) -> dict[str, Any]:
+    """Capture connection state safe for logging (never secrets)."""
+    cm_servers = getattr(client, "cm_servers", None)
+    try:
+        cm_server_count: Optional[int] = len(cm_servers) if cm_servers is not None else 0
+    except Exception:  # noqa: BLE001 - diagnostic only
+        cm_server_count = None
+    return {
+        "connected": bool(getattr(client, "connected", False)),
+        "channel_secured": bool(getattr(client, "channel_secured", False)),
+        "logged_on": bool(getattr(client, "logged_on", False)),
+        "connecting": bool(getattr(client, "_connecting", False)),
+        "server": getattr(client, "current_server_addr", None),
+        "cm_servers": cm_server_count,
+    }
+
+
+def _format_connection(snapshot: dict[str, Any]) -> str:
+    return (
+        f"connected={snapshot['connected']}, "
+        f"channel_secured={snapshot['channel_secured']}, "
+        f"logged_on={snapshot['logged_on']}, "
+        f"connecting={snapshot['connecting']}, "
+        f"server={snapshot['server']!r}, "
+        f"cm_servers={snapshot['cm_servers']}"
+    )
+
+
+def _format_login_result(result: Any) -> str:
+    if result is None:
+        return "None"
+    try:
+        return f"{result.name} ({int(result)})"
+    except Exception:  # noqa: BLE001 - unknown/non-enum value
+        return repr(result)
+
+
+def _classify_login_failure(
+    pre_state: dict[str, Any],
+    post_state: dict[str, Any],
+    result: Any,
+    exc: Optional[BaseException],
+) -> str:
+    """Classify where an anonymous login failure occurred.
+
+    ``anonymous_login()`` returns an ``EResult`` for most failures and only
+    raises for transport/protocol errors, so both paths are classified.
+    """
+    if exc is not None:
+        frame_names: list[str] = []
+        tb = getattr(exc, "__traceback__", None)
+        while tb is not None:
+            frame_names.append(tb.tb_frame.f_code.co_name)
+            tb = tb.tb_next
+        if any(name in {"connect", "_recv_messages"} for name in frame_names):
+            return LOGIN_STAGE_CM_CONNECTION
+        if any(name in {"wait_event", "_pre_login"} for name in frame_names):
+            return LOGIN_STAGE_SECURE_CHANNEL
+        if any(name in {"wait_msg", "send", "anonymous_login"} for name in frame_names):
+            return LOGIN_STAGE_ANONYMOUS_AUTH
+        return LOGIN_STAGE_UNKNOWN
+
+    if result is None:
+        return LOGIN_STAGE_UNKNOWN
+    if result == EResult.TryAnotherCM:
+        # _pre_login() returns TryAnotherCM when the secure channel handshake
+        # does not complete within its timeout.
+        return LOGIN_STAGE_SECURE_CHANNEL
+    if result == EResult.Fail:
+        if not pre_state.get("connected"):
+            return LOGIN_STAGE_CM_CONNECTION
+        if not pre_state.get("channel_secured"):
+            return LOGIN_STAGE_SECURE_CHANNEL
+        return LOGIN_STAGE_ANONYMOUS_AUTH
+    # Any other server-provided result is an anonymous-authentication outcome.
+    return LOGIN_STAGE_ANONYMOUS_AUTH
+
 
 class PicsAuthError(RuntimeError):
     """Anonymous PICS login failed after all configured attempts."""
@@ -87,25 +170,42 @@ class PicsClient:
     # -------------------------------------------------------------------- auth
 
     def connect(self) -> None:
-        """Anonymous login to Steam PICS with retries and exponential backoff."""
+        """Anonymous login to Steam PICS with retries and exponential backoff.
+
+        ``anonymous_login()`` returns an ``EResult`` for most failures instead of
+        raising. Non-OK results are therefore treated as failed attempts, logged
+        with their result code and failure stage, and retried. The final error
+        preserves the last result code, stage and connection status.
+        """
         if self._client is None:
             self._client = SteamClient()
 
-        result = None
-        last_error: Optional[Exception] = None
+        result: Any = None
+        last_error: Optional[BaseException] = None
+        attempts_made = 0
+        last_stage = LOGIN_STAGE_UNKNOWN
+        last_connection: dict[str, Any] = _connection_snapshot(self._client)
 
         for attempt in range(1, self._login_attempts + 1):
+            attempts_made = attempt
+            pre_state = _connection_snapshot(self._client)
             try:
                 result = self._client.anonymous_login()
-                break
             except Exception as exc:  # transport/login errors must be retried
                 last_error = exc
                 self.failed_requests += 1
-                logger.warning(
-                    "Anonymous PICS login attempt %d/%d failed: %s",
+                post_state = _connection_snapshot(self._client)
+                last_stage = _classify_login_failure(pre_state, post_state, None, exc)
+                last_connection = post_state
+                logger.exception(
+                    "Anonymous PICS login attempt %d/%d raised %s (stage=%s, "
+                    "connection_before=%s, connection_after=%s)",
                     attempt,
                     self._login_attempts,
-                    exc,
+                    type(exc).__name__,
+                    last_stage,
+                    _format_connection(pre_state),
+                    _format_connection(post_state),
                 )
                 if attempt < self._login_attempts:
                     delay = min(
@@ -113,11 +213,51 @@ class PicsClient:
                         self._retry_max_seconds,
                     )
                     time.sleep(delay)
+                continue
+
+            if result == EResult.OK:
+                break
+
+            # Non-OK EResult: record it and retry like an exception so the real
+            # result code is preserved instead of being reported as unknown.
+            self.failed_requests += 1
+            post_state = _connection_snapshot(self._client)
+            last_error = None
+            last_stage = _classify_login_failure(pre_state, post_state, result, None)
+            last_connection = post_state
+            logger.warning(
+                "Anonymous PICS login attempt %d/%d returned %s (stage=%s, "
+                "connection_before=%s, connection_after=%s)",
+                attempt,
+                self._login_attempts,
+                _format_login_result(result),
+                last_stage,
+                _format_connection(pre_state),
+                _format_connection(post_state),
+            )
+            if attempt < self._login_attempts:
+                delay = min(
+                    self._retry_base_seconds * (2 ** (attempt - 1)),
+                    self._retry_max_seconds,
+                )
+                time.sleep(delay)
 
         if result != EResult.OK:
-            self.last_login_error = str(last_error) if last_error is not None else "unknown error"
+            if last_error is not None:
+                error_part = f"{type(last_error).__name__}: {last_error}"
+            elif result is None:
+                error_part = "no result"
+            else:
+                error_part = "no exception"
+            self.last_login_error = (
+                f"stage={last_stage}, result={_format_login_result(result)}, "
+                f"attempts={attempts_made}/{self._login_attempts}, "
+                f"connection={_format_connection(last_connection)}, "
+                f"error={error_part}"
+            )
             raise PicsAuthError(
-                f"Anonymous PICS login failed after {self._login_attempts} attempt(s): {self.last_login_error}"
+                f"Anonymous PICS login failed after {attempts_made} attempt(s): "
+                f"{self.last_login_error}"
             )
 
         self.successful_requests += 1
