@@ -8,7 +8,7 @@ Uses the existing project conventions: creates a PicsClient (anonymous login),
 opens a database session, runs one incremental sync, prints a structured
 summary, and always closes the client and database.
 
-Exit codes: 0 = completed, 1 = failed / force_update_required / skipped / error.
+Exit codes: 0 = completed, 1 = failed / skipped / error.
 """
 
 import argparse

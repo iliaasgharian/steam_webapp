@@ -226,7 +226,7 @@ def register_missing(db: Session, appids: list[int], miss_threshold: int = 2) ->
 class SyncResult:
     """Outcome of one incremental sync run."""
 
-    status: str  # "completed" | "failed" | "force_update_required" | "skipped"
+    status: str  # "completed" | "failed" | "skipped"
     last_change_number: Optional[int]
     processed: int = 0
     missing: int = 0
@@ -246,8 +246,10 @@ def sync_incremental(db: Session, client: "PicsClient") -> SyncResult:
     2. Ensure a baseline change number exists (capture it if the bootstrap
        never ran).
     3. Fetch changes since the last persisted change number.
-    4. If PICS demands a full update (``force_full_app_update``), do NOT
-       advance the change number; report a structured result.
+    4. If PICS demands a full update (``force_full_app_update``), the
+       response already carries the full app-change list; process it like
+       a normal response and advance the change number only after the
+       writes commit.
     5. Extract changed appids, resolve product info (client batches internally)
        and upsert resolved products via the idempotent upsert logic.
     6. Register unresolved appids via ``register_missing`` (two-miss threshold,
@@ -281,20 +283,8 @@ def sync_incremental(db: Session, client: "PicsClient") -> SyncResult:
 
         changes = client.get_changes_since(last_cn, app_changes=True, package_changes=False)
 
-        if getattr(changes, "force_full_app_update", False):
-            last_error = (
-                "PICS requires a full update (force_full_app_update); "
-                "change number was not advanced"
-            )
-            status = "force_update_required"
-            return SyncResult(
-                status=status,
-                last_change_number=last_cn,
-                started_at=started_at,
-                finished_at=utcnow(),
-                last_error=last_error,
-            )
-
+        # A force_full_app_update response already carries the full app-change
+        # list; process it like any other response.
         changed = [int(c.appid) for c in (getattr(changes, "app_changes", None) or [])]
         current_cn = int(getattr(changes, "current_change_number", last_cn) or last_cn)
 

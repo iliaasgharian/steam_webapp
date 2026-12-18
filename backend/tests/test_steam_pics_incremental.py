@@ -37,8 +37,10 @@ class FakeSyncClient:
         self.fail_product_info = fail_product_info
         self.successful_requests = 0
         self.failed_requests = 0
+        self.requested_since = []
 
     def get_changes_since(self, change_number, *, app_changes=True, package_changes=False):
+        self.requested_since.append(int(change_number))
         return self.changes
 
     def get_product_info(self, appids):
@@ -188,8 +190,8 @@ def test_database_exception_rolls_back_and_keeps_change_number(db_session, monke
     assert db_session.query(Game).filter(Game.appid == 200).count() == 0
 
 
-# 8. force_full_app_update
-def test_force_full_app_update(db_session):
+# 8. force_full_app_update recovery
+def test_force_full_app_update_without_app_changes_advances_change_number(db_session):
     save_change_number(db_session, 100, run_type="incremental")
     fake = FakeSyncClient(
         FakeChanges(app_changes=[], current_change_number=150, force_full_app_update=True)
@@ -197,11 +199,108 @@ def test_force_full_app_update(db_session):
 
     result = sync_incremental(db_session, fake)
 
-    assert result.status == "force_update_required"
-    assert result.last_change_number == 100
+    assert result.status == "completed"
+    assert result.last_change_number == 150
+    state = get_or_create_state(db_session)
+    assert state.last_change_number == 150
+
+
+def test_force_full_app_update_recovers_and_processes_full_change_list(db_session, monkeypatch):
+    save_change_number(db_session, 100, run_type="incremental")
+    db_session.add(Game(appid=999, name="Unrelated"))
+    db_session.add(
+        Game(
+            appid=200,
+            name="Seed 200",
+            short_description="store description",
+            price_final=1999,
+            header_image="store.png",
+        )
+    )
+    db_session.commit()
+
+    # Recovery must reuse the changes feed only; the numeric bootstrap scan
+    # must not run during a force update.
+    monkeypatch.setattr(
+        "app.services.steam_pics_scanner.run_bootstrap_scan",
+        lambda *args, **kwargs: pytest.fail("bootstrap scan must not run during force recovery"),
+    )
+
+    fake = FakeSyncClient(
+        FakeChanges(app_changes=[200, 300], current_change_number=250, force_full_app_update=True),
+        lookup=lambda batch: _all_products(batch),
+    )
+
+    result = sync_incremental(db_session, fake)
+
+    assert result.status == "completed"
+    assert result.last_change_number == 250
+    assert result.processed == 2
+    assert result.missing == 0
+    assert fake.requested_since == [100]  # one changes request, no rescan
+    state = get_or_create_state(db_session)
+    assert state.last_change_number == 250
+    assert db_session.query(Game).filter(Game.appid.in_([200, 300])).count() == 2
+    assert db_session.query(Game).filter(Game.appid == 999).count() == 1
+
+    game200 = db_session.query(Game).filter(Game.appid == 200).one()
+    assert game200.short_description == "store description"
+    assert game200.price_final == 1999
+    assert game200.header_image == "store.png"
+
+
+def test_force_recovery_is_resumable_after_request_failure(db_session):
+    save_change_number(db_session, 100, run_type="incremental")
+    changes = FakeChanges(app_changes=[200], current_change_number=250, force_full_app_update=True)
+
+    first = FakeSyncClient(changes, fail_product_info=True)
+    first_result = sync_incremental(db_session, first)
+    assert first_result.status == "failed"
+    assert get_or_create_state(db_session).last_change_number == 100
+    assert db_session.query(Game).filter(Game.appid == 200).count() == 0
+
+    second = FakeSyncClient(changes, lookup=lambda batch: _all_products(batch))
+    second_result = sync_incremental(db_session, second)
+    assert second_result.status == "completed"
+    assert get_or_create_state(db_session).last_change_number == 250
+    assert db_session.query(Game).filter(Game.appid == 200).count() == 1
+
+
+def test_force_recovery_database_failure_keeps_change_number(db_session, monkeypatch):
+    save_change_number(db_session, 100, run_type="incremental")
+    fake = FakeSyncClient(
+        FakeChanges(app_changes=[200], current_change_number=250, force_full_app_update=True),
+        lookup=lambda batch: _all_products(batch),
+    )
+
+    def fail_upsert(*args, **kwargs):
+        raise RuntimeError("db exploded")
+
+    monkeypatch.setattr(sync_module, "upsert_products", fail_upsert)
+
+    result = sync_incremental(db_session, fake)
+
+    assert result.status == "failed"
     assert result.last_error is not None
     state = get_or_create_state(db_session)
     assert state.last_change_number == 100
+    assert db_session.query(Game).filter(Game.appid == 200).count() == 0
+
+
+def test_force_recovery_is_idempotent(db_session):
+    save_change_number(db_session, 100, run_type="incremental")
+    fake = FakeSyncClient(
+        FakeChanges(app_changes=[200], current_change_number=250, force_full_app_update=True),
+        lookup=lambda batch: _all_products(batch),
+    )
+
+    first_result = sync_incremental(db_session, fake)
+    second_result = sync_incremental(db_session, fake)
+
+    assert first_result.status == "completed"
+    assert second_result.status == "completed"
+    assert get_or_create_state(db_session).last_change_number == 250
+    assert db_session.query(Game).filter(Game.appid == 200).count() == 1
 
 
 # 9. Lock already held
