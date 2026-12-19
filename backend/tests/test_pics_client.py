@@ -6,6 +6,7 @@ All tests use an injected FakeSteamClient — no real Steam connection, no netwo
 
 import logging
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -19,6 +20,17 @@ from app.services.pics_client import (
     PicsRequestError,
 )
 from steam.enums import EResult
+
+
+class FakeCMList(list):
+    """Mimics steam's CMServerList: bad marks do not remove entries."""
+
+    def __init__(self, servers=("cm-a", "cm-b")) -> None:
+        super().__init__(servers)
+        self.bad: list = []
+
+    def mark_bad(self, server_addr) -> None:
+        self.bad.append(server_addr)
 
 
 class FakeSteamClient:
@@ -37,6 +49,7 @@ class FakeSteamClient:
         self.fail_product_info = fail_product_info
         self.login_calls = 0
         self.logout_called = False
+        self.disconnect_calls = 0
         self.product_calls: list[list[int]] = []
         # Connection state used by PicsClient diagnostics.
         self.connected = True
@@ -44,7 +57,7 @@ class FakeSteamClient:
         self.logged_on = False
         self._connecting = False
         self.current_server_addr = ("127.0.0.1", 27017)
-        self.cm_servers = ["cm-a", "cm-b"]
+        self.cm_servers = FakeCMList()
 
     def anonymous_login(self):
         self.login_calls += 1
@@ -56,6 +69,12 @@ class FakeSteamClient:
         if self._login_error is not None:
             raise self._login_error
         return self._login_result
+
+    def disconnect(self):
+        self.disconnect_calls += 1
+        self.connected = False
+        self.channel_secured = False
+        self.logged_on = False
 
     def get_product_info(self, apps=None):
         batch = list(apps or [])
@@ -93,6 +112,8 @@ def _make_client(fake: FakeSteamClient, **kwargs) -> PicsClient:
         batch_size=2,
         batch_pause_seconds=0,
         login_attempts=2,
+        login_retry_base_seconds=0.01,
+        login_retry_max_seconds=0.01,
         retry_base_seconds=0.01,
         retry_max_seconds=0.01,
         request_attempts=2,
@@ -126,33 +147,36 @@ def test_connect_failure_raises_after_max_attempts():
 @pytest.mark.parametrize(
     ("pre_state", "post_state", "result", "expected_stage"),
     [
+        # Fail with no CM ever dialed: connect genuinely failed.
         (
             {"connected": False, "channel_secured": False},
-            {"connected": False, "channel_secured": False},
+            {"connected": False, "channel_secured": False, "server": None},
             EResult.Fail,
             LOGIN_STAGE_CM_CONNECTION,
         ),
+        # Fail after a CM was dialed: logon-stage timeout/reply. pre_state is
+        # disconnected by construction, so it must not drive the label.
         (
-            {"connected": True, "channel_secured": False},
-            {"connected": True, "channel_secured": False},
-            EResult.Fail,
-            LOGIN_STAGE_SECURE_CHANNEL,
-        ),
-        (
-            {"connected": True, "channel_secured": True},
             {"connected": False, "channel_secured": False},
+            {"connected": False, "channel_secured": False, "server": ("1.2.3.4", 27017)},
             EResult.Fail,
             LOGIN_STAGE_ANONYMOUS_AUTH,
         ),
         (
             {"connected": True, "channel_secured": True},
-            {"connected": False, "channel_secured": False},
+            {"connected": False, "channel_secured": False, "server": ("1.2.3.4", 27017)},
+            EResult.Fail,
+            LOGIN_STAGE_ANONYMOUS_AUTH,
+        ),
+        (
+            {"connected": True, "channel_secured": True},
+            {"connected": False, "channel_secured": False, "server": ("1.2.3.4", 27017)},
             EResult.TryAnotherCM,
             LOGIN_STAGE_SECURE_CHANNEL,
         ),
         (
             {"connected": True, "channel_secured": True},
-            {"connected": False, "channel_secured": False},
+            {"connected": False, "channel_secured": False, "server": ("1.2.3.4", 27017)},
             EResult.ServiceUnavailable,
             LOGIN_STAGE_ANONYMOUS_AUTH,
         ),
@@ -189,6 +213,80 @@ def test_login_failure_classification_by_exception_stage():
             pics_client_module._classify_login_failure(pre_state, post_state, None, excinfo.value)
             == expected_stage
         )
+
+
+def test_fail_result_marks_cm_bad_and_forces_disconnect():
+    # Fail(2) is a logon-stage stall: the wrapper must exclude that CM (the
+    # library does not mark Fail bad) and close the socket so the next attempt
+    # cannot reuse the same connection.
+    fake = FakeSteamClient(login_results=[EResult.Fail, EResult.OK])
+    fake.current_server_addr = ("9.9.9.9", 27017)
+    client = _make_client(fake, login_attempts=2)
+
+    client.connect()
+
+    assert fake.cm_servers.bad == [("9.9.9.9", 27017)]
+    assert fake.disconnect_calls == 1
+    assert fake.login_calls == 2
+    assert client.successful_requests == 1
+
+
+def test_stale_socket_forced_disconnect_on_non_fail_results():
+    # ServiceUnavailable: the real CM drops the connection itself, but if a
+    # socket were still open the wrapper must close it so the next attempt
+    # dials a fresh CM. Only Fail gets an extra mark_bad from us (the
+    # library already marks ServiceUnavailable/TryAnotherCM).
+    fake = FakeSteamClient(login_results=[EResult.ServiceUnavailable, EResult.OK])
+    client = _make_client(fake, login_attempts=2)
+
+    client.connect()
+
+    assert fake.disconnect_calls == 1
+    assert fake.cm_servers.bad == []
+    assert fake.login_calls == 2
+
+
+def test_disconnect_not_called_when_already_disconnected():
+    fake = FakeSteamClient(login_results=[EResult.ServiceUnavailable, EResult.OK])
+    fake.connected = False  # CM already dropped us, as the real library does
+    fake.current_server_addr = None
+    client = _make_client(fake, login_attempts=2)
+
+    client.connect()
+
+    assert fake.disconnect_calls == 0
+    assert fake.login_calls == 2
+
+
+def test_login_backoff_uses_longer_jittered_schedule():
+    # base 5s / cap 60s -> nominal 5, 10, 20, 40, then capped at 60,
+    # each with ±20% jitter and never exceeding the cap.
+    nominal = [5.0, 10.0, 20.0, 40.0, 60.0]
+    for attempt, expected in enumerate(nominal, start=1):
+        for _ in range(25):
+            delay = pics_client_module._login_backoff_delay(attempt, 5.0, 60.0)
+            assert 0.8 * expected - 1e-9 <= delay <= min(1.2 * expected, 60.0) + 1e-9
+
+
+def test_connect_sleeps_with_login_backoff_schedule():
+    fake = FakeSteamClient(
+        login_results=[EResult.ServiceUnavailable, EResult.Fail, EResult.OK]
+    )
+    client = _make_client(
+        fake,
+        login_attempts=3,
+        login_retry_base_seconds=5.0,
+        login_retry_max_seconds=60.0,
+    )
+
+    with patch.object(pics_client_module.time, "sleep") as sleep_mock:
+        client.connect()
+
+    delays = [call.args[0] for call in sleep_mock.call_args_list]
+    assert len(delays) == 2  # one sleep between each pair of attempts
+    for attempt, delay in zip((1, 2), delays):
+        expected = min(5.0 * (2 ** (attempt - 1)), 60.0)
+        assert 0.8 * expected <= delay <= min(1.2 * expected, 60.0)
 
 
 def test_connect_retries_non_ok_login_result_and_logs_diagnostics(caplog):
