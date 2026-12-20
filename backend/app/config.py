@@ -20,6 +20,19 @@ STEAM_CURRENT_PLAYERS_URL = "https://api.steampowered.com/ISteamUserStats/GetNum
 # Be conservative with request pacing to avoid Steam's rate limits.
 REQUEST_DELAY_SECONDS = 1.5
 
+# Steam Store / Web API client policy (app/services/steam_client.py).
+STEAM_STORE_PRIMARY_CC = "us"          # region for games.price_* + first price-snapshot country
+STEAM_STORE_CC_EXTRA: list = []        # extra regions to snapshot, e.g. ["de", "gb"]
+STEAM_HTTP_MAX_ATTEMPTS = 4            # attempts per HTTP request (including the first)
+STEAM_HTTP_BACKOFF_BASE_SECONDS = 1.0  # exponential backoff base between attempts
+STEAM_HTTP_BACKOFF_MAX_SECONDS = 60.0  # exponential backoff cap
+STEAM_HTTP_RETRY_AFTER_CAP_SECONDS = 120.0  # ceiling for server-provided Retry-After
+
+# Snapshot job (app/scripts/record_snapshots.py).
+SNAPSHOT_MAX_GAMES_PER_PASS = 300      # rotation cap so one pass fits the 15-min window
+SNAPSHOT_GAME_TYPES = ("game",)        # Game.type values snapshotted; NULL type always included
+STEAM_STORE_MISS_TTL_HOURS = 168       # don't re-probe store-missing appids for 7 days
+
 # Auth (placeholders — replace with real secrets via environment variables)
 JWT_SECRET_KEY = "CHANGE_ME_BEFORE_PRODUCTION"
 JWT_ALGORITHM = "HS256"

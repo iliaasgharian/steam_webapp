@@ -18,9 +18,25 @@ from app.models.category import Category
 from app.models.player_snapshot import PlayerSnapshot
 from app.schemas.game import (
     GameListResponse, GameListItem, GameDetail, PlayerHistoryResponse, PlayerSnapshotOut,
+    PriceHistoryResponse, PriceSnapshotOut,
 )
 
 router = APIRouter(prefix="/api/games", tags=["games"])
+
+# Supported `range` query values -> lookback window ("all" = no cutoff).
+_RANGE_WINDOWS = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+}
+
+
+def _range_cutoff(range_value: str) -> Optional[datetime]:
+    """UTC cutoff for a `range` param, or None for "all"/unknown."""
+    window = _RANGE_WINDOWS.get(range_value)
+    if window is None:
+        return None
+    return datetime.utcnow() - window
 
 
 def _game_to_detail(game: Game) -> GameDetail:
@@ -114,13 +130,57 @@ def get_player_history(
         raise HTTPException(status_code=404, detail="Game not found")
 
     query = db.query(PlayerSnapshot).filter(PlayerSnapshot.game_id == game.id)
-    # NOTE: actual time-window filtering (24h/7d/30d) should be added once
-    # snapshots exist; left as "all" behavior for now since the fetch script
-    # that populates this table hasn't been built yet.
+    cutoff = _range_cutoff(range)
+    if cutoff is not None:
+        query = query.filter(PlayerSnapshot.recorded_at >= cutoff)
     snapshots = query.order_by(PlayerSnapshot.recorded_at.asc()).all()
 
     return PlayerHistoryResponse(
         appid=appid,
         range=range,
         data=[PlayerSnapshotOut(recorded_at=s.recorded_at, player_count=s.player_count) for s in snapshots],
+    )
+
+
+@router.get("/{appid}/price-history", response_model=PriceHistoryResponse)
+def get_price_history(
+    appid: int,
+    range: str = Query("30d", pattern="^(24h|7d|30d|all)$"),
+    country: Optional[str] = Query(
+        None, min_length=2, max_length=2, description="Store country code, e.g. us, de"
+    ),
+    db: Session = Depends(get_db),
+):
+    """Historical price snapshots for a game, newest data returned ascending.
+
+    `country` filters to one store region (e.g. `us`, `de`); omit it for the
+    primary region's history mixed with any other tracked regions.
+    """
+    game = db.query(Game).filter(Game.appid == appid).first()
+    if not game:
+        raise HTTPException(status_code=404, detail="Game not found")
+
+    query = db.query(PriceSnapshot).filter(PriceSnapshot.game_id == game.id)
+    if country:
+        query = query.filter(PriceSnapshot.country == country.lower())
+    cutoff = _range_cutoff(range)
+    if cutoff is not None:
+        query = query.filter(PriceSnapshot.recorded_at >= cutoff)
+    snapshots = query.order_by(PriceSnapshot.recorded_at.asc()).all()
+
+    return PriceHistoryResponse(
+        appid=appid,
+        range=range,
+        country=country.lower() if country else None,
+        data=[
+            PriceSnapshotOut(
+                recorded_at=s.recorded_at,
+                price_initial=s.price_initial,
+                price_final=s.price_final,
+                discount_percent=s.discount_percent,
+                currency=s.currency,
+                country=s.country,
+            )
+            for s in snapshots
+        ],
     )

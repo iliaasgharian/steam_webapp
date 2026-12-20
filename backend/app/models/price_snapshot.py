@@ -12,6 +12,9 @@ class PriceSnapshot(Base):
     price_final = Column(Integer, nullable=True)    # cents
     discount_percent = Column(Integer, nullable=True)
     currency = Column(String, nullable=True)
+    # Store country code the price was observed in ("us", "de", ...) — lets one
+    # table hold history for multiple regions without a second table.
+    country = Column(String, nullable=False, default="us", server_default="us")
     recorded_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
     game = relationship("Game", back_populates="price_snapshots")
     __table_args__ = (Index("ix_price_snapshots_game_recorded", "game_id", "recorded_at"),)

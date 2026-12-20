@@ -79,3 +79,19 @@ class PlayerHistoryResponse(BaseModel):
     appid: int
     range: str
     data: list[PlayerSnapshotOut]
+
+
+class PriceSnapshotOut(BaseModel):
+    recorded_at: datetime
+    price_initial: Optional[int] = None
+    price_final: Optional[int] = None
+    discount_percent: Optional[int] = None
+    currency: Optional[str] = None
+    country: Optional[str] = None
+
+
+class PriceHistoryResponse(BaseModel):
+    appid: int
+    range: str
+    country: Optional[str] = None
+    data: list[PriceSnapshotOut]
