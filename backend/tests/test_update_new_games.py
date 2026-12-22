@@ -10,7 +10,15 @@ import pytest
 
 from app.scripts import update_new_games
 from app.scripts.update_new_games import main
+from app.services.appdb_catalog import AppdbCatalog, AppdbCatalogError
 from app.services.steam_client import AppDetailsOutcome
+
+
+@pytest.fixture(autouse=True)
+def _default_to_getapplist(monkeypatch):
+    """Existing tests exercise the keyed GetAppList path with a fake client;
+    appdb-source tests opt back in explicitly."""
+    monkeypatch.setattr(update_new_games, "STEAM_CATALOG_SOURCE", "getapplist")
 
 
 class FakeListClient:
@@ -151,3 +159,128 @@ def test_miss_cache_resets_between_tests(db_session):
     # Guard: the module-level dict must not leak across tests.
     _reset_miss_cache()
     assert update_new_games._store_misses == {}
+
+
+# ------------------------------------------------- appdb catalog source (Phase B)
+
+
+def _appdb_catalog(entries, stale=False):
+    from datetime import datetime
+
+    return AppdbCatalog(
+        entries=list(entries),
+        fetched_at=datetime.utcnow(),
+        fetched_count=len(entries),
+        valid_count=len(entries),
+        invalid_count=0,
+        duplicate_count=0,
+        last_commit_date=None,
+        is_stale=stale,
+    )
+
+
+def _use_appdb_source(monkeypatch, catalog):
+    monkeypatch.setattr(update_new_games, "STEAM_CATALOG_SOURCE", "appdb")
+    monkeypatch.setattr(
+        "app.services.appdb_catalog.fetch_catalog", lambda **kwargs: catalog
+    )
+
+
+def test_appdb_delta_discovers_and_inserts_store_verified(monkeypatch, db_session):
+    # Upstream suggests names; the STORE decides what gets written.
+    _use_appdb_source(
+        monkeypatch,
+        _appdb_catalog([(620, "Upstream Suggested Name"), (570, "Upstream Dota")]),
+    )
+    client = FakeListClient(
+        app_list=[],  # unused on the appdb path
+        details={
+            620: (AppDetailsOutcome.FOUND, _game_details("Store Verified Name")),
+            570: (AppDetailsOutcome.NOT_AVAILABLE, None),
+        },
+    )
+
+    stats = main(client=client, db=db_session)
+
+    assert stats["listed"] == 2
+    assert stats["new_candidates"] == 2
+    assert stats["inserted"] == 1
+    assert stats["store_missing"] == 1
+
+    row = db_session.query(update_new_games.Game).filter_by(appid=620).one()
+    assert row.name == "Store Verified Name"  # NOT the upstream name
+    assert row.fetch_success is True
+    # The store-less appid was not inserted, only miss-cached.
+    assert db_session.query(update_new_games.Game).filter_by(appid=570).count() == 0
+    assert 570 in update_new_games._store_misses
+
+
+def test_removed_games_remain_active_and_untouched(monkeypatch, db_session):
+    from app.models.game import Game
+    from datetime import datetime
+
+    existing = Game(
+        appid=999,
+        name="Delisted Somewhere",
+        type="game",
+        is_active=True,
+        pics_miss_count=3,
+        last_seen_at=datetime(2026, 12, 1),
+    )
+    db_session.add(existing)
+    db_session.commit()
+
+    # Upstream snapshot no longer lists 999 — delta sync must ignore it.
+    _use_appdb_source(monkeypatch, _appdb_catalog([(620, "Portal 2")]))
+    client = FakeListClient(
+        app_list=[],
+        details={620: (AppDetailsOutcome.FOUND, _game_details("Portal 2"))},
+    )
+
+    stats = main(client=client, db=db_session)
+
+    assert stats["inserted"] == 1
+    db_session.expire_all()
+    row = db_session.query(Game).filter_by(appid=999).one()
+    assert row.is_active is True                 # never deactivated
+    assert row.name == "Delisted Somewhere"      # never touched
+    assert row.pics_miss_count == 3              # PICS lifecycle untouched
+    assert row.last_seen_at == datetime(2026, 12, 1)
+
+
+def test_stale_upstream_is_additive_only(monkeypatch, db_session):
+    from app.models.game import Game
+
+    db_session.add(Game(appid=999, name="Existing", type="game", is_active=True))
+    db_session.commit()
+
+    _use_appdb_source(monkeypatch, _appdb_catalog([(620, "Portal 2")], stale=True))
+    client = FakeListClient(
+        app_list=[],
+        details={620: (AppDetailsOutcome.FOUND, _game_details("Portal 2"))},
+    )
+
+    stats = main(client=client, db=db_session)
+
+    # Stale source still works additively; absence is never removal evidence.
+    assert stats["inserted"] == 1
+    assert db_session.query(Game).filter_by(appid=999, is_active=True).count() == 1
+
+
+def test_appdb_source_failure_aborts_cleanly(monkeypatch, db_session):
+    def _boom(**kwargs):
+        raise AppdbCatalogError("game.json validation failed: truncated")
+
+    monkeypatch.setattr(update_new_games, "STEAM_CATALOG_SOURCE", "appdb")
+    monkeypatch.setattr("app.services.appdb_catalog.fetch_catalog", _boom)
+    client = FakeListClient(app_list=[], details={})
+
+    try:
+        main(client=client, db=db_session)
+    except AppdbCatalogError:
+        pass
+    else:
+        raise AssertionError("expected AppdbCatalogError to propagate")
+
+    # Nothing was written, nothing was deactivated.
+    assert db_session.query(update_new_games.Game).count() == 0

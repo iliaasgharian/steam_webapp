@@ -1,12 +1,24 @@
 """
-Incremental sync: fetch details for Steam apps that are not in the database
-yet and insert them as new games.
+Incremental sync: discover Steam apps that are not in the database yet and
+insert them as new games (verified through the Store API first).
 
 Intended to run periodically (e.g. from a scheduler or cron) once the backend
 is up — new Steam releases then get picked up without a full re-fetch.
 
 Run with:
     python -m app.scripts.update_new_games
+
+Catalog source (config STEAM_CATALOG_SOURCE):
+    "appdb"      (default) keyless games-only snapshot — data/game.json of
+                 Austrum-lab/steam-appdb. ADDITIVE ONLY: appids absent from
+                 the upstream snapshot are never removed or deactivated here
+                 (a stale upstream is explicitly not removal evidence; the
+                 source logs its own freshness warning at 48 h).
+    "getapplist" Steam Web API IStoreService/GetAppList (needs STEAM_API_KEY).
+
+Upstream names are never written over existing rows: newly discovered appids
+are verified with the Store API and inserted via upsert_game, so store data
+remains authoritative.
 
 Store-miss handling:
     Appids whose appdetails probe answers ``success: false`` have no store
@@ -22,15 +34,29 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from app.config import STEAM_STORE_MISS_TTL_HOURS
+from app.config import STEAM_CATALOG_SOURCE, STEAM_STORE_MISS_TTL_HOURS
 from app.database import SessionLocal
 from app.models.game import Game
+from app.services import appdb_catalog
+from app.services.appdb_catalog import AppdbCatalogError
 from app.services.game_service import upsert_game
 from app.services.steam_client import AppDetailsOutcome, SteamClient
 
 # appid -> UTC timestamp of the last "no store page" probe (process-local).
 _store_misses: dict[int, datetime] = {}
 _MISS_TTL = timedelta(hours=STEAM_STORE_MISS_TTL_HOURS)
+
+
+def _discover_app_list(client: SteamClient) -> list[dict]:
+    """Catalog discovery from the configured source.
+
+    Returns [{"appid": int, "name": str}, ...]. Only ADDS candidate appids —
+    callers insert what is missing; nothing here removes existing rows.
+    """
+    if STEAM_CATALOG_SOURCE == "getapplist":
+        return client.get_app_list()
+    catalog = appdb_catalog.fetch_catalog()
+    return [{"appid": appid, "name": name} for appid, name in catalog.entries]
 
 
 def _is_recent_miss(appid: int, now: Optional[datetime] = None) -> bool:
@@ -66,7 +92,11 @@ def main(client: Optional[SteamClient] = None, db: Optional[Session] = None) -> 
 
     try:
         try:
-            app_list = client.get_app_list()
+            app_list = _discover_app_list(client)
+        except AppdbCatalogError as exc:
+            # Upstream snapshot rejected (fetch/validation) — nothing written.
+            print(f"Catalog source unavailable: {exc}")
+            raise
         except Exception as exc:
             print(f"Failed to fetch the Steam app list: {exc}")
             print(

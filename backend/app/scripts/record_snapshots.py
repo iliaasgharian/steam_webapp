@@ -6,9 +6,19 @@ Run periodically (e.g. every 15 minutes) with:
 Design (see PHASE plan / config knobs):
     - Uses the shared SteamClient, so every probe gets retries, 429/Retry-After
       handling and pacing instead of a bare requests call.
-    - Rotation: games with the oldest (or no) snapshot are processed first and
-      each pass is capped at SNAPSHOT_MAX_GAMES_PER_PASS, so a large catalog
-      is covered over several intervals instead of overrunning one window.
+    - Rotation: games with the oldest store probe (or none) are processed
+      first — least-recently-probed via last_fetched_at, with the least-
+      recently-snapshot time as tiebreaker — and each pass is capped at
+      SNAPSHOT_MAX_GAMES_PER_PASS, so a large catalog is covered over
+      several intervals instead of overrunning one window. The store-probe
+      LRU is what keeps store-less rows (success: false) from hogging the
+      head of the queue and stalling hydration at catalog scale.
+    - Progressive hydration: a row that is not yet store-verified
+      (fetch_success falsy, e.g. seeded from the upstream catalog) is fully
+      hydrated through upsert_game on the first primary-country FOUND probe.
+      Hydration reuses the SAME appdetails request as the price probe —
+      zero additional requests or pacing pressure. Store data stays
+      authoritative; already-verified rows are never re-hydrated here.
     - Only active games (is_active) of snapshotted types are considered
       (SNAPSHOT_GAME_TYPES; rows with an unknown/NULL type are always
       included — they are most likely games).
@@ -20,7 +30,11 @@ Design (see PHASE plan / config knobs):
       paid games without a price_overview are skipped for that pass (no
       invented prices, games.* left untouched).
     - Store-missing appids (success: false) and transient API errors are
-      counted and never abort the pass — the next run retries them.
+      counted and never abort the pass. A transient error changes no game
+      state at all (it is simply retried later); NOT_AVAILABLE only bumps
+      the probe timestamp so the row rotates to the back of the queue.
+      Neither outcome ever deactivates, rejects or deletes a game —
+      is_active and every PICS lifecycle field are written only by PICS.
 """
 
 import logging
@@ -40,7 +54,7 @@ from app.database import SessionLocal
 from app.models.game import Game
 from app.models.player_snapshot import PlayerSnapshot
 from app.models.price_snapshot import PriceSnapshot
-from app.services.game_service import _extract_price
+from app.services.game_service import _extract_price, upsert_game
 from app.services.steam_client import AppDetailsOutcome, SteamClient
 
 logger = logging.getLogger(__name__)
@@ -53,7 +67,17 @@ _EPOCH = datetime(1970, 1, 1)
 
 
 def _rotation_query(db: Session, cap: int):
-    """Games to process this pass: least-recently-snapshot first, capped."""
+    """Games to process this pass: least-recently store-probed first, capped.
+
+    Ordering:
+        1. last_fetched_at (coalesced to epoch) — the store-probe LRU. Every
+           successful or store-missing probe bumps it, so rows that cannot
+           produce a player snapshot (store-less appids) rotate to the back
+           instead of permanently occupying the head of the queue.
+        2. last player-snapshot time — least-recently-snapshot first (the
+           original rotation key, now the tiebreaker).
+        3. Game.id — deterministic final tiebreak.
+    """
     last_player = (
         db.query(
             PlayerSnapshot.game_id.label("game_id"),
@@ -63,6 +87,7 @@ def _rotation_query(db: Session, cap: int):
         .subquery()
     )
     last_at = func.coalesce(last_player.c.last_recorded_at, _EPOCH)
+    probe_at = func.coalesce(Game.last_fetched_at, _EPOCH)
     return (
         db.query(Game, last_at.label("last_recorded_at"))
         .outerjoin(last_player, last_player.c.game_id == Game.id)
@@ -72,7 +97,7 @@ def _rotation_query(db: Session, cap: int):
             # NULL type = unknown (e.g. PICS-only rows): assume game.
             or_(Game.type.is_(None), Game.type.in_(SNAPSHOT_GAME_TYPES)),
         )
-        .order_by(last_at.asc(), Game.id.asc())
+        .order_by(probe_at.asc(), last_at.asc(), Game.id.asc())
         .limit(cap)
         .all()
     )
@@ -140,6 +165,7 @@ def _process_game(
     db: Session, client: SteamClient, game: Game, countries: list[str], stats: dict
 ) -> None:
     now = datetime.utcnow()
+    primary_cc = countries[0]
 
     count = client.get_current_player_count(game.appid)
     if count is not None:
@@ -149,11 +175,33 @@ def _process_game(
     for cc in countries:
         outcome, details = client.fetch_app_details(game.appid, cc=cc)
         if outcome is AppDetailsOutcome.NOT_AVAILABLE:
+            # No store page: rotate this row to the back of the queue so it
+            # cannot hog the pass head. No rejection, no deactivation —
+            # fetch_success and is_active are left exactly as they were.
             stats["not_available"] += 1
+            game.last_fetched_at = now
             continue
         if outcome is AppDetailsOutcome.TRANSIENT_ERROR:
+            # Transient failure: change NOTHING (no state, no timestamp) so
+            # the row stays near the head and is retried on a later pass.
+            # Never deactivates or permanently rejects the game.
             stats["transient"] += 1
             continue
+
+        # FOUND — primary country drives catalog hydration + display price.
+        if cc == primary_cc:
+            if not bool(game.fetch_success) and details and details.get("name"):
+                # Progressive hydration: this row is not yet store-verified
+                # (e.g. seeded from the upstream catalog). Same request as
+                # the price probe — upsert_game commits and refreshes.
+                hydrated = upsert_game(db, game.appid, details)
+                if hydrated is not None:
+                    game = hydrated
+                    stats["hydrated"] += 1
+            else:
+                # Verified row: record the probe for rotation LRU only —
+                # never overwrite existing store-derived data here.
+                game.last_fetched_at = now
         _record_price(db, game, details or {}, cc, now, stats)
 
 
@@ -172,6 +220,7 @@ def main(
         "games": 0,
         "players": 0,
         "prices": 0,
+        "hydrated": 0,
         "not_available": 0,
         "transient": 0,
         "price_skipped": 0,
@@ -204,8 +253,9 @@ def main(
         db.commit()
         logger.info(
             "Snapshot pass: %(games)d games, %(players)d players, %(prices)d prices, "
-            "%(not_available)d store-missing, %(transient)d transient errors, "
-            "%(price_skipped)d unpriced, %(exceptions)d exceptions",
+            "%(hydrated)d hydrated, %(not_available)d store-missing, "
+            "%(transient)d transient errors, %(price_skipped)d unpriced, "
+            "%(exceptions)d exceptions",
             stats,
         )
         return stats

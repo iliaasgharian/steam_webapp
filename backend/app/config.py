@@ -33,6 +33,28 @@ SNAPSHOT_MAX_GAMES_PER_PASS = 300      # rotation cap so one pass fits the 15-mi
 SNAPSHOT_GAME_TYPES = ("game",)        # Game.type values snapshotted; NULL type always included
 STEAM_STORE_MISS_TTL_HOURS = 168       # don't re-probe store-missing appids for 7 days
 
+# External games-only catalog source (app/services/appdb_catalog.py).
+# "appdb"     = keyless upstream snapshot of data/game.json (default; needs
+#               no Steam Web API key and imports games only).
+# "getapplist"= Steam Web API IStoreService/GetAppList (requires STEAM_API_KEY).
+STEAM_CATALOG_SOURCE = os.getenv("STEAM_CATALOG_SOURCE", "appdb")
+APPDB_GAME_JSON_URL = (
+    "https://raw.githubusercontent.com/Austrum-lab/steam-appdb/master/data/game.json"
+)
+APPDB_COMMITS_API_URL = (
+    "https://api.github.com/repos/Austrum-lab/steam-appdb/commits"
+    "?path=data/game.json&per_page=1"
+)
+APPDB_STALE_AFTER_HOURS = 48        # warn when the upstream snapshot is older
+APPDB_MIN_VALID_ENTRIES = 100_000   # reject truncated/corrupt snapshots before writing
+APPDB_HTTP_TIMEOUT_SECONDS = 60     # per-request timeout for the ~10 MB snapshot
+APPDB_HTTP_MAX_ATTEMPTS = 3         # attempts per upstream request (incl. first)
+APPDB_HTTP_BACKOFF_BASE_SECONDS = 1.0
+APPDB_HTTP_BACKOFF_MAX_SECONDS = 15.0
+
+# Catalog seeding (app/scripts/seed_catalog.py).
+SEED_BATCH_SIZE = 500               # rows per committed batch
+
 # Auth (placeholders — replace with real secrets via environment variables)
 JWT_SECRET_KEY = "CHANGE_ME_BEFORE_PRODUCTION"
 JWT_ALGORITHM = "HS256"

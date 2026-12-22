@@ -326,3 +326,127 @@ def test_one_game_failure_does_not_kill_pass(db_session):
     assert stats["exceptions"] == 1
     # The other game still got processed.
     assert (570, "us") in client.detail_calls
+
+
+# ------------------------------------------------------- progressive hydration
+
+
+def _full_details(name="Portal 2"):
+    return (
+        AppDetailsOutcome.FOUND,
+        {
+            "name": name,
+            "type": "game",
+            "is_free": False,
+            "short_description": "Stored description",
+            "price_overview": {
+                "initial": 1999,
+                "final": 1999,
+                "discount_percent": 0,
+                "currency": "USD",
+            },
+            "genres": [{"id": "1", "description": "Action"}],
+        },
+    )
+
+
+def test_unverified_game_hydrated_on_found(db_session):
+    game = _create_game(db_session, name="Upstream Seed Name", fetch_success=False)
+    client = FakeStoreClient(details={(620, "us"): _full_details("Portal 2")})
+
+    stats = _run(db_session, client)
+
+    db_session.expire_all()
+    row = db_session.query(Game).filter_by(appid=620).one()
+    assert stats["hydrated"] == 1
+    assert row.fetch_success is True            # now store-verified
+    assert row.name == "Portal 2"               # store name replaced seed name
+    assert row.short_description == "Stored description"
+    assert row.last_fetched_at is not None
+    assert row.is_active is True                # never deactivated
+    assert row.price_final == 1999              # display price from store
+    # The SAME probe still produced the price snapshot (zero extra requests).
+    assert stats["prices"] == 1
+    assert len(_snapshots(db_session, row.id)) == 1
+
+
+def test_verified_game_not_rehydrated(db_session):
+    game = _create_game(
+        db_session,
+        name="Trusted Store Name",
+        fetch_success=True,
+        short_description="Old description",
+    )
+    client = FakeStoreClient(details={(620, "us"): _full_details("Different Name")})
+
+    stats = _run(db_session, client)
+
+    db_session.expire_all()
+    row = db_session.query(Game).filter_by(appid=620).one()
+    assert stats["hydrated"] == 0               # verified rows are not re-hydrated
+    assert row.name == "Trusted Store Name"     # existing store data untouched
+    assert row.short_description == "Old description"
+    assert row.last_fetched_at is not None      # probe recorded for rotation LRU
+
+
+def test_not_available_rotates_out_and_stays_active(db_session):
+    _create_game(db_session, appid=620, name="Storeless", fetch_success=False)
+    _create_game(db_session, appid=570, name="Other", fetch_success=False)
+    client = FakeStoreClient(
+        details={(620, "us"): (AppDetailsOutcome.NOT_AVAILABLE, None)}
+    )
+
+    first = _run(db_session, client, max_games=1)
+    assert client.detail_calls == [(620, "us")]  # lower id first
+    assert first["not_available"] == 1
+
+    second = _run(db_session, client, max_games=1)
+    # A's probe timestamp moved it to the back — B is now at the queue head,
+    # so store-less rows cannot hog the pass at catalog scale.
+    assert client.detail_calls[-1] == (570, "us")
+
+    db_session.expire_all()
+    row = db_session.query(Game).filter_by(appid=620).one()
+    assert row.fetch_success is False           # NOT rejected as unavailable
+    assert row.is_active is True                # NOT deactivated
+    assert row.last_fetched_at is not None      # probe recorded (rotates out)
+
+
+def test_transient_error_changes_nothing_and_is_retried(db_session):
+    _create_game(db_session, appid=620, name="Flaky", fetch_success=False)
+    client = FakeStoreClient(details={})  # default outcome: TRANSIENT_ERROR
+
+    first = _run(db_session, client, max_games=1)
+    second = _run(db_session, client, max_games=1)
+
+    assert first["transient"] == 1
+    assert second["transient"] == 1
+    # Retried on the very next pass (no state was changed to rotate it away).
+    assert client.detail_calls == [(620, "us"), (620, "us")]
+
+    db_session.expire_all()
+    row = db_session.query(Game).filter_by(appid=620).one()
+    assert row.fetch_success is False           # not permanently rejected
+    assert row.is_active is True                # not deactivated
+    assert row.last_fetched_at is None          # no state change at all
+
+
+def test_hydration_never_touches_pics_lifecycle_fields(db_session):
+    game = _create_game(db_session, name="Seeded", fetch_success=False)
+    game.pics_miss_count = 7
+    game.last_seen_at = datetime(2026, 12, 1)
+    game.first_discovered_at = datetime(2026, 11, 1)
+    game.last_updated_at = datetime(2026, 11, 2)
+    db_session.commit()
+
+    client = FakeStoreClient(details={(620, "us"): _full_details("Portal 2")})
+    _run(db_session, client)
+
+    db_session.expire_all()
+    row = db_session.query(Game).filter_by(appid=620).one()
+    assert row.fetch_success is True            # store-verified
+    assert row.pics_miss_count == 7             # PICS lifecycle untouched
+    assert row.last_seen_at == datetime(2026, 12, 1)
+    assert row.first_discovered_at == datetime(2026, 11, 1)
+    assert row.last_updated_at == datetime(2026, 11, 2)
+    assert row.is_active is True
